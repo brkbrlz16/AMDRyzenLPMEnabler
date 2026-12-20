@@ -32,6 +32,43 @@
 			<string>IOResources</string>
 			<key>IOResourceMatch</key>
 			<string>IOBSD</string>
+			<key>LPMSettings</key>
+			<dict>
+				<key>EPPControl</key>
+				<true/>
+				<key>EPP</key>
+				<integer>255</integer>
+				<key>DisableBoost</key>
+				<true/>
+				<key>EnableC6Idle</key>
+				<true/>
+				<key>EnableLegacyLPM</key>
+				<true/>
+				<key>CustomProfile</key>
+				<false/>
+				<key>PPTWatts</key>
+				<integer>0</integer>
+				<key>CHTCCelsius</key>
+				<integer>0</integer>
+				<key>BoostLimitMHz</key>
+				<integer>0</integer>
+				<key>MinClockMHz</key>
+				<integer>0</integer>
+				<key>MaxClockMHz</key>
+				<integer>0</integer>
+				<key>ApplyUnsaveable</key>
+				<false/>
+				<key>WakeDelaySeconds</key>
+				<integer>6</integer>
+				<key>Enforce</key>
+				<false/>
+				<key>EnforceIntervalSeconds</key>
+				<integer>10</integer>
+				<key>XCPMVersion</key>
+				<integer>2</integer>
+				<key>Verbose</key>
+				<false/>
+			</dict>
 		</dict>
 	</dict>
 	<key>NSHumanReadableCopyright</key>

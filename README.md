@@ -1,94 +1,169 @@
 # AMDRyzenLPMEnabler
 
-Makes macOS **Low Power Mode** work on AMD Ryzen Hackintoshes: the native toggle
+Makes macOS **Low Power Mode** work on AMD Ryzen Hackintoshes. The native toggle
 (Control Center, System Settings › Battery, `pmset lowpowermode`) stays on, and
-turning it on switches the CPU to AMD's power-saving EPP.
-
-## Why it is needed
-
-On x86 Macs, `powerd` applies Low Power Mode through `/dev/xcpm`, a device that
-Apple's Intel CPU power management (XCPM) provides. On AMD it does not exist, so
-`powerd` logs
-
-```
-PMH: failed to open /dev/xcpm (-2)
-PMH: set_lpm_x86 failed
-PMH: inconsistent state (powerd:0 != notifyd:1), file a radar!
-```
-
-keeps its own state off, and the toggle flips back by itself.
+turning it on switches the CPU to power-saving settings. Turning it off puts the
+previous settings back.
 
 ## What it does
 
-- Creates `/dev/xcpm` and answers the only two commands `powerd` sends to it:
-  the version check (`0xC0045800`, answers `2`) and Low Power Mode on/off
-  (`0xC0045822`). `powerd` then records the state, so the toggle and the
-  `com.apple.system.lowpowermode` notification behave as on a real Mac.
-- Low Power Mode **on**: reads the EPP in force from AMDRyzenCPUPowerManagement,
-  remembers it, and sets EPP **255** (power save, the same value as RyzenStatus'
-  Eco preset and Linux amd-pstate's `power`).
-- Low Power Mode **off**: gives the remembered EPP back, unless something else
-  changed EPP in the meantime.
-- While Low Power Mode is on, checks every 10 s and puts EPP 255 back if
-  something else wrote another EPP (for example RyzenStatus re-applying a
-  profile at login). That newer EPP becomes the one restored later. Thermal
-  throttling (EPP 255 forced by the AMD kext) is left alone.
-- After wake: re-applies 6 s after wake, after RyzenStatus has re-applied its
-  saved profile.
-- After a restart with Low Power Mode left on: `powerd` turns it on again at
-  boot, the kext waits for AMDRyzenCPUPowerManagement and applies it.
+- **Makes the toggle stick.** On x86, macOS applies Low Power Mode through
+  `/dev/xcpm`, which only exists on Intel. Without it `powerd` fails
+  (`set_lpm_x86 failed`) and the toggle flips back. This kext provides
+  `/dev/xcpm` and answers `powerd`, so Low Power Mode turns on as on a real Mac:
+  the toggle stays on, the battery icon turns yellow and apps are told.
+- **Changes CPU settings in Low Power Mode**, through AMDRyzenCPUPowerManagement:
 
-EPP is changed through AMDRyzenCPUPowerManagement's own interface (read 23,
-write 25), from the kernel task, so it works without `-amdpnopchk` and keeps that
-kext's state and locking consistent. It is not tied to any laptop model.
+  | Setting | Default in Low Power Mode |
+  |---|---|
+  | EPP (energy-performance preference) | 255, power save |
+  | Core Performance Boost | off |
+  | CC6 idle (deep core sleep) | on |
+  | Legacy P-state limit (Zen 1/2 only) | LPM |
 
-## Requirements
+  Optional, off by default: power limit, thermal limit, boost clock ceiling and
+  min/max clock (see [Custom profile](#custom-profile)).
+- **Puts everything back.** Each setting is saved before it is changed and
+  restored when Low Power Mode turns off. If something else changed a setting
+  while Low Power Mode was on, that newer value is kept.
+- **Survives sleep and restart.** After wake it re-applies its settings. After a
+  restart with Low Power Mode left on, macOS turns it back on and the kext applies
+  it once AMDRyzenCPUPowerManagement is ready.
 
-- AMDRyzenCPUPowerManagement (the RyzenStatus / SMCAMDProcessor build that has
-  selectors 23 and 25) on a CPU with CPPC EPP.
+## What it doesn't do
+
+- It does not enable Intel power management (XCPM). `/dev/xcpm` here only
+  answers the two commands `powerd` sends for Low Power Mode.
+- It does not touch voltages, curve optimizer, overclocking or fans.
+- It does not change anything while Low Power Mode is off.
+- It does not write anything to disk or NVRAM. Saved values live in memory.
+- It does not work without AMDRyzenCPUPowerManagement (the toggle still works,
+  but no CPU setting changes).
+
+## Dependencies
+
+- macOS on an AMD Ryzen CPU, booted with OpenCore.
+- **AMDRyzenCPUPowerManagement** (SMCAMDProcessor) with a user client that
+  provides the selectors listed under [How it talks to the CPU](#how-it-talks-to-the-cpu).
+  3.41.0 or later for everything; older versions lose the settings they lack.
+- A CPU with CPPC for EPP and the clock range; settings the CPU lacks are
+  skipped.
 - No Lilu.
 
-If AMDRyzenCPUPowerManagement is missing or the CPU has no CPPC EPP, the kext
-still answers `powerd` (so the toggle works and apps see Low Power Mode) but
-does not change EPP.
+Recommended boot argument for AMDRyzenCPUPowerManagement: `-amdcppcactive`, so
+CPPC is active from boot. Without it, the first EPP change engages CPPC, and it
+stays engaged until restart.
 
-## Install
+`-amdpnopchk` is **not** needed: the kext talks to AMDRyzenCPUPowerManagement
+from inside the kernel.
 
-1. Copy `AMDRyzenLPMEnabler.kext` to `EFI/OC/Kexts`.
-2. In `config.plist` › Kernel › Add, add an entry:
+## Setup
+
+1. Download the release zip and copy `AMDRyzenLPMEnabler.kext` to `EFI/OC/Kexts`.
+2. In `config.plist` › Kernel › Add, add an entry after AMDRyzenCPUPowerManagement:
    - BundlePath: `AMDRyzenLPMEnabler.kext`
    - ExecutablePath: `Contents/MacOS/AMDRyzenLPMEnabler`
    - PlistPath: `Contents/Info.plist`
    - Arch: `x86_64`, Enabled: `true`, MinKernel/MaxKernel: empty
-3. Reboot.
+3. Optional: edit the settings (below).
+4. Reboot, then turn Low Power Mode on.
 
-## Boot arguments
+Safe first test: set `EPPControl` to `false`, reboot and check that the toggle
+stays on. Then set it back to `true`.
 
-| Argument | Effect |
-|---|---|
-| `amdlpmepp=N` | EPP to use in Low Power Mode (0–255, default 255) |
-| `-amdlpmoff` | Answer `powerd` only; never touch EPP |
-| `amdlpmxcpmver=N` | Version answered to `powerd` (default 2), in case a future macOS expects another |
+## Settings
+
+All settings are in the kext's own `Contents/Info.plist`, under
+`IOKitPersonalities › AMDRyzenLPMEnabler › LPMSettings`. Edit the file in
+`EFI/OC/Kexts`, then reboot. To undo a change, put the old file back.
+
+### Defaults (applied in Low Power Mode)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `EPPControl` | `true` | `false`: only make the toggle work, never change CPU settings |
+| `EPP` | `255` | EPP in Low Power Mode, 0 (performance) to 255 (power save) |
+| `DisableBoost` | `true` | Turn Core Performance Boost off |
+| `EnableC6Idle` | `true` | Turn CC6 idle on. Set to `false` if you turned CC6 off because of hangs |
+| `EnableLegacyLPM` | `true` | Legacy P-state limit LPM. Zen 1/2 only, skipped on newer CPUs |
+
+Each one is saved before it is changed and restored exactly.
+
+### Custom profile
+
+Hardware-specific values, all ignored unless `CustomProfile` is `true`. Each key
+is independent; `0` means "not changed".
+
+| Key | Range | Meaning |
+|---|---|---|
+| `CustomProfile` | `false` | Master switch for the keys below |
+| `PPTWatts` | 1–500 | Package power limit |
+| `CHTCCelsius` | 40–95 | Thermal limit |
+| `BoostLimitMHz` | 400–10000 | Boost clock ceiling |
+| `MinClockMHz` | 400–10000 | Lowest clock (CPPC minimum) |
+| `MaxClockMHz` | 400–10000 | Highest clock (CPPC maximum), applies under load too |
+| `ApplyUnsaveable` | `false` | See below |
+
+**About power limit, thermal limit and boost ceiling:** the firmware cannot
+report them. The kext can only save them when a tool has set them since boot or
+the last wake. When their previous value is unknown, the kext leaves them alone.
+`ApplyUnsaveable` = `true` changes them anyway; they then stay at the Low Power
+Mode value until a tool sets them again, the next sleep or a restart. Only turn
+it on if a tool re-applies your settings when Low Power Mode turns off.
+
+### Behaviour
+
+| Key | Default | Meaning |
+|---|---|---|
+| `WakeDelaySeconds` | `6` | Re-apply this long after wake, after tools restore their own settings |
+| `Enforce` | `false` | Check every setting periodically and re-apply it if a tool changed it. The changed value becomes the one restored later |
+| `EnforceIntervalSeconds` | `10` | How often `Enforce` checks |
+| `XCPMVersion` | `2` | Version reported to `powerd` (change only if a future macOS asks for another) |
+| `Verbose` | `false` | Log more detail |
+
+## Working with other tools
+
+Apps that set CPU power settings (EPP, boost, power limits) will overwrite the
+Low Power Mode values when they apply their own settings, for example at login
+or after wake. Either:
+
+- make the tool hold its settings while Low Power Mode is on, and re-apply them
+  a couple of seconds after it turns off. A tool can detect this Low Power Mode
+  as: notify key `com.apple.system.lowpowermode` is 1 **and** `/dev/xcpm` exists;
+- or turn on `Enforce`.
+
+Do not set `MinClockMHz`/`MaxClockMHz` if another tool manages the CPPC clock
+range (for example an idle clock limit); the two would overwrite each other.
 
 ## Checking it
 
 ```bash
 ls -l /dev/xcpm
-ioreg -rc AMDRyzenLPMEnabler | grep -E '"(LowPowerMode|LPMApplied|LPMEPP|PreviousEPP|AMDKextConnected|EPPControl|LastError)"'
+ioreg -rc AMDRyzenLPMEnabler -d 1
 log show --last 10m --predicate 'process == "powerd" AND eventMessage CONTAINS "PMH"'
 log show --last 10m --predicate 'sender == "AMDRyzenLPMEnabler"'
 ```
 
-With Low Power Mode on, `powerd` should log `PMH: State is now ON` and no
-`set_lpm_x86 failed`; `ioreg` should show `LPMApplied = Yes` and `LPMEPP = 255`.
+With Low Power Mode on, `powerd` logs `PMH: State is now ON`. In `ioreg`,
+`CPUSettings` shows for each setting whether it is enabled, the saved value, the
+Low Power Mode value and a note (applied, restored, skipped and why).
 
-## Notes
+## How it talks to the CPU
 
-- Using Low Power Mode engages CPPC active mode if it was off (the AMD kext's
-  EPP write always does); turning Low Power Mode off restores the EPP value but
-  leaves CPPC engaged until restart.
-- While Low Power Mode is on, EPP changes made in RyzenStatus are held back and
-  applied when Low Power Mode turns off.
+AMDRyzenCPUPowerManagement user client, opened from the kernel task:
+
+| Setting | Read | Write |
+|---|---|---|
+| EPP | 23 | 25 |
+| Core Performance Boost | 11 | 12 |
+| CC6 idle | 34 | 61 |
+| Legacy P-state limit | 13, 18 | 14, 19 |
+| Power limit | 36 (last value set) | 41 |
+| Thermal limit | 45 (last value set) | 46 |
+| Boost ceiling | 62 (last value set) | 67 |
+| CPPC min/max | 68 | 69 |
+
+Version 8, capabilities 62 and CPU flags 26 decide which settings are used.
 
 ## Build
 
