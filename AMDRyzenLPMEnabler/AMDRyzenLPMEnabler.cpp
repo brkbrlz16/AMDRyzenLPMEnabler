@@ -46,7 +46,7 @@ static_assert(kXcpmIocLpmCtl  == 0xC0045822UL, "XCPM LPM ioctl");
 // AMDRyzenCPUPowerManagement selectors
 enum : uint32_t {
     kSelPStateClocks = 1,   // struct out: float MHz[8], [0] = P0 (base clock)
-    kSelVersion      = 8,   // struct out: version string
+    kSelMetrics      = 4,   // struct out: floats, [0] package W, [1] package temperature C
     kSelCPBRead      = 11,  // struct out: u64[2] supported, on
     kSelCPBWrite     = 12,  // in: 1/0
     kSelPPMRead      = 13,  // struct out: u64 limit != 0
@@ -85,12 +85,14 @@ enum : uint64_t {
     kFlagLegacyPState = 1ULL << 1,
 };
 
-static inline uint32_t ver(uint32_t a, uint32_t b, uint32_t c) { return (a << 16) | (b << 8) | c; }
-
 static const uint32_t kRetryMs       = 2000;
 static const uint32_t kSlowRetryMs   = 30000;
 static const uint32_t kFastRetries   = 30;
 static const uint32_t kRestoreTries  = 5;
+static const uint32_t kHotRetryMs    = 5000;
+// The AMD kext holds EPP at 255 from above 95 C until below 85 C. Under 80 C
+// an EPP of 255 is certainly a setting and not the throttle.
+static const uint32_t kThrottleMaybeC = 80;
 static const uint64_t kApuCurrentMa  = 100000;   // TDC/EDC placeholder, ignored on APUs
 
 static const char *const kLeverName[kLeverCount] = {
@@ -416,7 +418,8 @@ void AMDRyzenLPMEnabler::timerFired(IOTimerEventSource *) {
         if (ensure(fWakePending)) {
             fWakePending = false;
             fRetries = 0;
-            if (fCfg.enforce && fCfg.eppControl) schedule(fCfg.enforceIntervalSeconds * 1000);
+            if (fWaitingForCool) schedule(kHotRetryMs);
+            else if (fCfg.enforce && fCfg.eppControl) schedule(fCfg.enforceIntervalSeconds * 1000);
         } else {
             fRetries++;
             schedule(fRetries < kFastRetries ? kRetryMs : kSlowRetryMs);
@@ -517,38 +520,20 @@ bool AMDRyzenLPMEnabler::probe() {
     if (fProbed && fClient) return true;
     if (!openClient()) return false;
 
-    // Version string, e.g. "3.41.2"
-    char buf[32];
-    bzero(buf, sizeof(buf));
-    uint32_t size = sizeof(buf) - 1;
-    fAMDVersion = 0;
-    if (callAMD(kSelVersion, nullptr, 0, nullptr, 0, buf, &size) == kIOReturnSuccess) {
-        uint32_t part[3] = {0, 0, 0}, idx = 0;
-        for (const char *p = buf; *p && idx < 3; p++) {
-            if (*p >= '0' && *p <= '9') part[idx] = part[idx] * 10 + (uint32_t)(*p - '0');
-            else if (*p == '.') idx++;
-            else break;
-        }
-        fAMDVersion = ver(part[0], part[1], part[2]);
-        strlcpy(fAMDVersionString, buf, sizeof(fAMDVersionString));
-    } else {
-        strlcpy(fAMDVersionString, "unknown", sizeof(fAMDVersionString));
-    }
-
     uint64_t caps[5] = {0, 0, 0, 0, 0};
     fHaveCaps = callAMD(kSelCaps, nullptr, 0, caps, 5) == kIOReturnSuccess;
     fCaps = fHaveCaps ? caps[0] : 0;
 
     uint8_t info[24];
     bzero(info, sizeof(info));
-    size = sizeof(info);
+    uint32_t size = sizeof(info);
     fProfileFlags = 0;
     if (callAMD(kSelProfileInfo, nullptr, 0, nullptr, 0, info, &size) == kIOReturnSuccess && size >= 24)
         memcpy(&fProfileFlags, info + 16, sizeof(fProfileFlags));
 
     fProbed = true;
-    LOG("AMDRyzenCPUPowerManagement %s, capabilities 0x%llx%s, CPU flags 0x%llx",
-        fAMDVersionString, fCaps, fHaveCaps ? "" : " (not reported)", fProfileFlags);
+    LOG("AMDRyzenCPUPowerManagement capabilities 0x%llx%s, CPU flags 0x%llx",
+        fCaps, fHaveCaps ? "" : " (not reported)", fProfileFlags);
     return true;
 }
 
@@ -557,7 +542,6 @@ bool AMDRyzenLPMEnabler::probe() {
 // ---------------------------------------------------------------------------
 
 bool AMDRyzenLPMEnabler::leverSupported(LeverId id, const char *&why) {
-    bool newKext = fAMDVersion == 0 || fAMDVersion >= ver(3, 40, 0);
     switch (id) {
         case kLeverEPP:
             if (fHaveCaps && !(fCaps & kCapEPP)) { why = "no CPPC EPP on this CPU"; return false; }
@@ -565,7 +549,7 @@ bool AMDRyzenLPMEnabler::leverSupported(LeverId id, const char *&why) {
         case kLeverCPB:
             return true;   // read 11 tells, see readLever
         case kLeverC6:
-            if (!newKext || !fHaveCaps || !(fCaps & kCapC6)) { why = "CC6 idle control not available"; return false; }
+            if (!fHaveCaps || !(fCaps & kCapC6)) { why = "CC6 idle control not available"; return false; }
             return true;
         case kLeverLegacy:
             if ((fProfileFlags & (kFlagPMDispatch | kFlagLegacyPState)) != (kFlagPMDispatch | kFlagLegacyPState)) {
@@ -583,8 +567,8 @@ bool AMDRyzenLPMEnabler::leverSupported(LeverId id, const char *&why) {
             if (!fHaveCaps || !(fCaps & kCapBoost)) { why = "boost ceiling not available"; return false; }
             return true;
         case kLeverCPPC:
-            if ((fAMDVersion && fAMDVersion < ver(3, 41, 0)) || !fHaveCaps || !(fCaps & kCapCPPCRange)) {
-                why = "CPPC range needs AMDRyzenCPUPowerManagement 3.41.0+";
+            if (!fHaveCaps || !(fCaps & kCapCPPCRange)) {
+                why = "CPPC range not available";
                 return false;
             }
             return true;
@@ -672,6 +656,16 @@ IOReturn AMDRyzenLPMEnabler::readLever(LeverId id, LeverValue &cur, bool &known)
         default:
             return kIOReturnBadArgument;
     }
+}
+
+// True when an EPP of 255 may be the AMD kext's thermal throttle rather than a
+// setting: the EPP it will go back to can't be read then.
+bool AMDRyzenLPMEnabler::maybeThrottled() {
+    uint32_t m[80];                    // up to 64 cores + 3 values
+    bzero(m, sizeof(m));
+    uint32_t size = sizeof(m);
+    if (callAMD(kSelMetrics, nullptr, 0, nullptr, 0, m, &size) != kIOReturnSuccess || size < 8) return false;
+    return floatBitsToUInt(m[1]) >= kThrottleMaybeC;
 }
 
 IOReturn AMDRyzenLPMEnabler::writeLever(LeverId id, const LeverValue &v) {
@@ -783,6 +777,7 @@ bool AMDRyzenLPMEnabler::ensure(bool afterWake) {
     if (!probe()) return false;
 
     bool pending = false;
+    fWaitingForCool = false;
     char from[48], to[48];
 
     for (uint32_t i = 0; i < kLeverCount; i++) {
@@ -813,6 +808,15 @@ bool AMDRyzenLPMEnabler::ensure(bool afterWake) {
             continue;
         }
         lv.target = tgt;
+
+        // First look at EPP while the CPU may be throttled: 255 is in force now,
+        // but it goes back to the EPP requested before, which can't be read or
+        // saved yet. Wait until it can.
+        if (id == kLeverEPP && !lv.applied && cur.a == 0xFF && maybeThrottled()) {
+            lv.note = "CPU is hot, waiting to read the real EPP";
+            fWaitingForCool = true;
+            continue;
+        }
 
         if (known && sameValue(id, cur, tgt)) {
             lv.note = lv.applied ? "applied" : "already at the Low Power Mode value";
@@ -883,7 +887,9 @@ bool AMDRyzenLPMEnabler::restore() {
             known = false;
         }
 
-        if (known && !sameValue(id, cur, lv.target)) {
+        // EPP 255 on a hot CPU is the throttle hiding our EPP, not another tool's.
+        bool hidden = id == kLeverEPP && known && cur.a == 0xFF && lv.target.a != 0xFF && maybeThrottled();
+        if (known && !hidden && !sameValue(id, cur, lv.target)) {
             describe(id, cur, now, sizeof(now));
             LOG("%s: changed to %s while Low Power Mode was on, left as is", kLeverName[i], now);
             lv.note = "changed by something else, left as is";
@@ -928,7 +934,6 @@ void AMDRyzenLPMEnabler::publishState() {
     setProperty("LowPowerMode", fLpmRequested);
     setProperty("CPUControl", fCfg.eppControl);
     setProperty("AMDKextConnected", fClient != nullptr);
-    setProperty("AMDKextVersion", fAMDVersionString[0] ? fAMDVersionString : "not connected");
     setProperty("XCPMVersion", fCfg.xcpmVersion, 32);
     setProperty("LastError", (unsigned long long)fLastError, 32);
 

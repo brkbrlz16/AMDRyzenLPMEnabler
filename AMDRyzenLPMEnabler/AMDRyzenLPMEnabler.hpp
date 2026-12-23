@@ -109,12 +109,10 @@ private:
     IOReturn callAMD(uint32_t selector, const uint64_t *in, uint32_t inCount,
                      uint64_t *out = nullptr, uint32_t outCount = 0,
                      void *structOut = nullptr, uint32_t *structOutSize = nullptr);
-    bool     probe();                     // version + capabilities, once per connection
+    bool     probe();                     // capabilities, once per connection
     IOUserClient *fClient = nullptr;
     IOService    *fAMD = nullptr;
     bool     fProbed = false;
-    uint32_t fAMDVersion = 0;             // major << 16 | minor << 8 | patch
-    char     fAMDVersionString[24] = {};
     bool     fHaveCaps = false;
     uint64_t fCaps = 0;                   // selector 62 [0]
     uint64_t fProfileFlags = 0;           // selector 26 flags
@@ -125,6 +123,7 @@ private:
     void     updateWanted();
     bool     leverSupported(LeverId id, const char *&why);
     IOReturn readLever(LeverId id, LeverValue &cur, bool &known);
+    bool     maybeThrottled();
     IOReturn writeLever(LeverId id, const LeverValue &v);
     bool     computeTarget(LeverId id, const LeverValue &cur, LeverValue &target,
                            const char *&why, bool &pending);
@@ -138,6 +137,7 @@ private:
     bool     fLpmRequested = false;
     bool     fWakePending = false;        // next ensure() is the after-wake one
     bool     fRestorePending = false;
+    bool     fWaitingForCool = false;     // EPP hidden by thermal throttling
     uint32_t fRetries = 0;
     bool     fAsleep = false;
     IOReturn fLastError = kIOReturnSuccess;

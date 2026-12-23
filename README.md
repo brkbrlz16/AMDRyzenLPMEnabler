@@ -104,6 +104,11 @@ is independent; `0` means "not changed".
 | `MaxClockMHz` | 400–10000 | Highest clock (CPPC maximum), applies under load too |
 | `ApplyUnsaveable` | `false` | See below |
 
+**Not every chip has all of these.** Most laptop chips have no boost ceiling, and
+many have no thermal limit either: Renoir, Lucienne, Cezanne (for example the
+Ryzen 7 5800H), Rembrandt, Phoenix and Hawk Point have neither. Unsupported
+settings are skipped, and the kext's `CPUSettings` in `ioreg` says so.
+
 **About power limit, thermal limit and boost ceiling:** the firmware cannot
 report them. The kext can only save them when a tool has set them since boot or
 the last wake. When their previous value is unknown, the kext leaves them alone.
@@ -163,7 +168,7 @@ AMDRyzenCPUPowerManagement user client, opened from the kernel task:
 | Boost ceiling | 62 (last value set) | 67 |
 | CPPC min/max | 68 | 69 |
 
-Version 8, capabilities 62 and CPU flags 26 decide which settings are used.
+Capabilities (62) and CPU flags (26) decide which settings are used.
 
 ## Build
 
@@ -173,3 +178,7 @@ make zip VERSION=$(cat VERSION)
 ```
 
 GitHub Actions builds it on every push (`.github/workflows/build.yml`).
+
+## License and credits
+
+BSD 3-Clause, see [LICENSE](LICENSE). Credits are in [CREDITS.md](CREDITS.md).

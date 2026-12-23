@@ -6,7 +6,7 @@
 #
 # MacKernelSDK: git clone https://github.com/acidanthera/MacKernelSDK
 
-VERSION   ?= 1.0.0
+VERSION   ?= $(shell cat VERSION)
 NAME      := AMDRyzenLPMEnabler
 SDK       ?= MacKernelSDK
 BUILD     := build/Release
@@ -57,9 +57,14 @@ $(KEXT): $(OBJS) $(NAME)/Info.plist
 	sed 's/__VERSION__/$(VERSION)/g' $(NAME)/Info.plist > $@/Contents/Info.plist
 	plutil -lint $@/Contents/Info.plist
 
+# The release zip carries the licenses its contents ask for.
 zip: $(KEXT)
-	cd $(BUILD) && rm -f ../$(NAME)-$(VERSION)-RELEASE.zip && \
-	  zip -qry ../$(NAME)-$(VERSION)-RELEASE.zip $(NAME).kext
+	rm -rf build/zip build/$(NAME)-$(VERSION)-RELEASE.zip
+	mkdir -p build/zip/licenses
+	cp -R $(KEXT) build/zip/
+	cp LICENSE CREDITS.md build/zip/
+	cp $(SDK)/LICENSE.txt build/zip/licenses/MacKernelSDK-LICENSE.txt
+	cd build/zip && zip -qry ../$(NAME)-$(VERSION)-RELEASE.zip .
 
 clean:
 	rm -rf build
