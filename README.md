@@ -29,6 +29,9 @@ previous settings back.
 - **Survives sleep and restart.** After wake it re-applies its settings. After a
   restart with Low Power Mode left on, macOS turns it back on and the kext applies
   it once AMDRyzenCPUPowerManagement is ready.
+- **Survives plugging in and unplugging.** Some laptop firmware loads its own
+  power limits when the charger is connected or removed. The kext sends its
+  limits again a few seconds later.
 
 ## What it doesn't do
 
@@ -142,16 +145,26 @@ range (for example an idle clock limit); the two would overwrite each other.
 
 ## Checking it
 
+Turn Low Power Mode on, then:
+
 ```bash
-ls -l /dev/xcpm
-ioreg -rc AMDRyzenLPMEnabler -d 1
-log show --last 10m --predicate 'process == "powerd" AND eventMessage CONTAINS "PMH"'
-log show --last 10m --predicate 'sender == "AMDRyzenLPMEnabler"'
+ioreg -rc AMDRyzenLPMEnabler -d 1 -w0
 ```
 
-With Low Power Mode on, `powerd` logs `PMH: State is now ON`. In `ioreg`,
-`CPUSettings` shows for each setting whether it is enabled, the saved value, the
-Low Power Mode value and a note (applied, restored, skipped and why).
+`CPUSettings` shows for each setting whether it is enabled, the value saved from
+before, the Low Power Mode value and a note (applied, restored, or skipped and
+why). `Charger` shows the charger state the kext sees, and `ChargerResends` how
+many times it sent a limit again after a charger change.
+
+To check that macOS accepted Low Power Mode:
+
+```bash
+ls -l /dev/xcpm
+log show --last 10m --predicate 'process == "powerd" AND eventMessage CONTAINS "PMH"'
+```
+
+`powerd` should log `PMH: State is now ON`. The kext logs its changes too, but
+macOS does not keep kext messages on every system, so rely on `ioreg`.
 
 ## How it talks to the CPU
 

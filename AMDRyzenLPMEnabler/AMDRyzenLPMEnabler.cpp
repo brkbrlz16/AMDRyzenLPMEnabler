@@ -90,6 +90,10 @@ static const uint32_t kSlowRetryMs   = 30000;
 static const uint32_t kFastRetries   = 30;
 static const uint32_t kRestoreTries  = 5;
 static const uint32_t kHotRetryMs    = 5000;
+// Laptop firmware may load its own power limits when the charger is connected
+// or removed. Send ours again after that, and once more for slower firmware.
+static const uint32_t kChargerDelayMs[] = { 3000, 9000 };
+static const uint32_t kChargerPasses    = sizeof(kChargerDelayMs) / sizeof(kChargerDelayMs[0]);
 // The AMD kext holds EPP at 255 from above 95 C until below 85 C. Under 80 C
 // an EPP of 255 is certainly a setting and not the throttle.
 static const uint32_t kThrottleMaybeC = 80;
@@ -285,9 +289,12 @@ bool AMDRyzenLPMEnabler::start(IOService *provider) {
     fGate = IOCommandGate::commandGate(this);
     fTimer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AMDRyzenLPMEnabler::timerFired));
-    if (!fGate || !fTimer ||
+    fLimitTimer = IOTimerEventSource::timerEventSource(this,
+        OSMemberFunctionCast(IOTimerEventSource::Action, this, &AMDRyzenLPMEnabler::limitTimerFired));
+    if (!fGate || !fTimer || !fLimitTimer ||
         fWorkLoop->addEventSource(fGate) != kIOReturnSuccess ||
-        fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
+        fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess ||
+        fWorkLoop->addEventSource(fLimitTimer) != kIOReturnSuccess) {
         LOG("workloop setup failed");
         stop(provider);
         return false;
@@ -303,6 +310,7 @@ bool AMDRyzenLPMEnabler::start(IOService *provider) {
     }
 
     publishState();
+    watchCharger();
     registerService();
     LOG("started: /dev/xcpm v%u, CPU control %s, EPP %u, boost %s, C6 %s, legacy LPM %s, custom profile %s",
         fCfg.xcpmVersion, fCfg.eppControl ? "on" : "off", fCfg.epp,
@@ -316,6 +324,13 @@ void AMDRyzenLPMEnabler::stop(IOService *provider) {
     removeDevice();
 
     if (fPowerNotifier) { fPowerNotifier->remove(); fPowerNotifier = nullptr; }
+    if (fBatteryMatch) { fBatteryMatch->remove(); fBatteryMatch = nullptr; }
+    if (fBatteryInterest) { fBatteryInterest->remove(); fBatteryInterest = nullptr; }
+    if (fLimitTimer) {
+        fLimitTimer->cancelTimeout();
+        if (fWorkLoop) fWorkLoop->removeEventSource(fLimitTimer);
+        OSSafeReleaseNULL(fLimitTimer);
+    }
     if (fTimer) {
         fTimer->cancelTimeout();
         if (fWorkLoop) fWorkLoop->removeEventSource(fTimer);
@@ -353,7 +368,10 @@ IOReturn AMDRyzenLPMEnabler::gatedRequest(OSObject *owner, void *onArg, void *, 
     if (!self) return kIOReturnBadArgument;
     bool on = (uintptr_t)onArg != 0;
 
-    if (on != self->fLpmRequested) LOG("powerd: Low Power Mode %s", on ? "ON" : "OFF");
+    // powerd may repeat the state it already set: nothing to do, and a wake
+    // delay or a retry that is running must not be cut short.
+    if (on == self->fLpmRequested) return kIOReturnSuccess;
+    LOG("powerd: Low Power Mode %s", on ? "ON" : "OFF");
 
     if (on) {
         if (!self->fLpmRequested) {
@@ -441,6 +459,88 @@ void AMDRyzenLPMEnabler::timerFired(IOTimerEventSource *) {
 }
 
 // ---------------------------------------------------------------------------
+// Charger connected / removed
+// ---------------------------------------------------------------------------
+
+// Every macOS battery driver is an IOPMPowerSource that publishes
+// ExternalConnected and tells its clients when it updates. Desktops have none,
+// and then nothing here ever runs.
+void AMDRyzenLPMEnabler::watchCharger() {
+    OSDictionary *match = IOService::serviceMatching("IOPMPowerSource");
+    if (!match) return;
+    fBatteryMatch = IOService::addMatchingNotification(gIOFirstMatchNotification, match,
+        &AMDRyzenLPMEnabler::batteryFound, this);
+    match->release();
+}
+
+bool AMDRyzenLPMEnabler::batteryFound(void *target, void *, IOService *battery, IONotifier *) {
+    auto *self = (AMDRyzenLPMEnabler *)target;
+    if (!self || !battery || self->fBatteryInterest) return true;
+    self->noteCharger(battery);
+    self->fBatteryInterest = battery->registerInterest(gIOGeneralInterest,
+        &AMDRyzenLPMEnabler::batteryChanged, self);
+    return true;
+}
+
+IOReturn AMDRyzenLPMEnabler::batteryChanged(void *target, void *, UInt32, IOService *battery,
+                                            void *, vm_size_t) {
+    auto *self = (AMDRyzenLPMEnabler *)target;
+    if (self && battery) self->noteCharger(battery);
+    return kIOReturnSuccess;
+}
+
+// Runs on the battery driver's thread: only remember the state and start the
+// timer, never wait here.
+void AMDRyzenLPMEnabler::noteCharger(IOService *battery) {
+    OSObject *o = battery->copyProperty("ExternalConnected");
+    OSBoolean *b = OSDynamicCast(OSBoolean, o);
+    UInt32 now = b ? (b->isTrue() ? kChargerOn : kChargerOff) : kChargerUnknown;
+    if (o) o->release();
+
+    UInt32 before = fCharger;
+    if (now == kChargerUnknown || now == before) return;
+    if (!OSCompareAndSwap(before, now, &fCharger)) return;
+    if (before == kChargerUnknown) return;        // first reading, not a change
+    fChargerPass = 0;
+    if (fLimitTimer) fLimitTimer->setTimeoutMS(kChargerDelayMs[0]);
+}
+
+void AMDRyzenLPMEnabler::limitTimerFired(IOTimerEventSource *) {
+    // Asleep or just awake: the after-wake pass sends everything anyway.
+    if (!fAsleep && !fWakePending && fLpmRequested) resendLimits();
+    if (++fChargerPass < kChargerPasses && fLimitTimer)
+        fLimitTimer->setTimeoutMS(kChargerDelayMs[fChargerPass]);
+    publishState();
+}
+
+// The firmware can replace these limits without the AMD kext knowing, so its
+// record still shows ours: send them again without comparing.
+void AMDRyzenLPMEnabler::resendLimits() {
+    static const LeverId limits[] = { kLeverPPT, kLeverCHTC, kLeverBoost };
+    if (!fCfg.eppControl || !probe()) return;
+
+    for (LeverId id : limits) {
+        Lever &lv = fLevers[id];
+        if (!lv.wanted || !lv.supported || !lv.haveTarget || !(lv.saved || lv.applied)) continue;
+
+        LeverValue cur;
+        bool known = false;
+        if (readLever(id, cur, known) != kIOReturnSuccess) continue;
+        if (known && !sameValue(id, cur, lv.target)) continue;   // another tool set it: theirs
+
+        IOReturn r = writeLever(id, lv.target);
+        if (r == kIOReturnSuccess) {
+            lv.applied = true;
+            lv.note = "applied (sent again after a charger change)";
+            fChargerResends++;
+            LOG("%s: sent again (charger %s)", kLeverName[id], fCharger == kChargerOn ? "connected" : "removed");
+        } else {
+            fLastError = r;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AMDRyzenCPUPowerManagement user client
 // ---------------------------------------------------------------------------
 
@@ -521,14 +621,18 @@ bool AMDRyzenLPMEnabler::probe() {
     if (!openClient()) return false;
 
     uint64_t caps[5] = {0, 0, 0, 0, 0};
-    fHaveCaps = callAMD(kSelCaps, nullptr, 0, caps, 5) == kIOReturnSuccess;
+    IOReturn r = callAMD(kSelCaps, nullptr, 0, caps, 5);
+    if (transientError(r)) { fLastError = r; return false; }   // still starting: ask again
+    fHaveCaps = r == kIOReturnSuccess;
     fCaps = fHaveCaps ? caps[0] : 0;
 
     uint8_t info[24];
     bzero(info, sizeof(info));
     uint32_t size = sizeof(info);
     fProfileFlags = 0;
-    if (callAMD(kSelProfileInfo, nullptr, 0, nullptr, 0, info, &size) == kIOReturnSuccess && size >= 24)
+    r = callAMD(kSelProfileInfo, nullptr, 0, nullptr, 0, info, &size);
+    if (transientError(r)) { fLastError = r; return false; }
+    if (r == kIOReturnSuccess && size >= 24)
         memcpy(&fProfileFlags, info + 16, sizeof(fProfileFlags));
 
     fProbed = true;
@@ -637,6 +741,7 @@ IOReturn AMDRyzenLPMEnabler::readLever(LeverId id, LeverValue &cur, bool &known)
             r = callAMD(kSelCPPCRead, nullptr, 0, o, 2);
             if (r != kIOReturnSuccess) return r;
             cur.a = o[1] & 0xFF;
+            cur.b = o[0] ? 1 : 0;           // the CPU only uses EPP with CPPC active
             known = true;
             return r;
 
@@ -704,8 +809,11 @@ bool AMDRyzenLPMEnabler::computeTarget(LeverId id, const LeverValue &cur, LeverV
             t.a = (uint64_t)fCfg.pptWatts * 1000;
             if (fCaps & kCapPPTDesktop) {
                 // Desktop parts set TDC and EDC with PPT: keep the ones in force.
-                if (!cur.b || !cur.c) { why = "TDC/EDC unknown until a tool sets them"; return false; }
-                t.b = cur.b; t.c = cur.c;
+                // Sleep clears the record of them: use the ones saved before.
+                const Lever &lv = fLevers[kLeverPPT];
+                t.b = cur.b ? cur.b : (lv.saved ? lv.prev.b : 0);
+                t.c = cur.c ? cur.c : (lv.saved ? lv.prev.c : 0);
+                if (!t.b || !t.c) { why = "TDC/EDC unknown until a tool sets them"; return false; }
             } else {
                 t.b = t.c = kApuCurrentMa;   // laptop APUs ignore them
             }
@@ -808,6 +916,7 @@ bool AMDRyzenLPMEnabler::ensure(bool afterWake) {
             continue;
         }
         lv.target = tgt;
+        lv.haveTarget = true;
 
         // First look at EPP while the CPU may be throttled: 255 is in force now,
         // but it goes back to the EPP requested before, which can't be read or
@@ -818,7 +927,11 @@ bool AMDRyzenLPMEnabler::ensure(bool afterWake) {
             continue;
         }
 
-        if (known && sameValue(id, cur, tgt)) {
+        bool inUse = id != kLeverEPP || cur.b;     // an EPP without CPPC does nothing yet
+        if (known && inUse && sameValue(id, cur, tgt)) {
+            // Remember it: after a sleep it may read differently, and it is
+            // still the value from before Low Power Mode.
+            if (!lv.applied && !lv.saved) { lv.prev = cur; lv.saved = true; }
             lv.note = lv.applied ? "applied" : "already at the Low Power Mode value";
             continue;
         }
@@ -935,6 +1048,9 @@ void AMDRyzenLPMEnabler::publishState() {
     setProperty("CPUControl", fCfg.eppControl);
     setProperty("AMDKextConnected", fClient != nullptr);
     setProperty("XCPMVersion", fCfg.xcpmVersion, 32);
+    setProperty("Charger", fCharger == kChargerOn ? "connected" :
+                           fCharger == kChargerOff ? "not connected" : "no battery found");
+    setProperty("ChargerResends", (unsigned long long)fChargerResends, 32);
     setProperty("LastError", (unsigned long long)fLastError, 32);
 
     OSDictionary *all = OSDictionary::withCapacity(kLeverCount);
@@ -951,7 +1067,7 @@ void AMDRyzenLPMEnabler::publishState() {
                 describe((LeverId)i, lv.prev, buf, sizeof(buf));
                 if (OSString *s = OSString::withCString(buf)) { d->setObject("Saved", s); s->release(); }
             }
-            if (lv.applied || lv.target.a || lv.target.b) {
+            if (lv.haveTarget) {
                 describe((LeverId)i, lv.target, buf, sizeof(buf));
                 if (OSString *s = OSString::withCString(buf)) { d->setObject("Target", s); s->release(); }
             }

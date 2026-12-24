@@ -42,6 +42,7 @@ struct LeverValue {
 struct Lever {
     bool        wanted = false;     // asked for by LPMSettings
     bool        supported = false;  // the CPU and the AMD kext can do it
+    bool        haveTarget = false; // target has been worked out
     bool        saved = false;      // prev holds the value from before Low Power Mode
     bool        applied = false;    // we wrote target during this Low Power Mode session
     LeverValue  prev;
@@ -102,6 +103,22 @@ private:
     static IOReturn gatedPowerEvent(OSObject *owner, void *msg, void *, void *, void *);
     void timerFired(IOTimerEventSource *sender);
     void schedule(uint32_t ms);
+
+    // ---- charger ----
+    enum : UInt32 { kChargerUnknown = 0, kChargerOff = 1, kChargerOn = 2 };
+    void watchCharger();
+    static bool batteryFound(void *target, void *refCon, IOService *battery, IONotifier *notifier);
+    static IOReturn batteryChanged(void *target, void *refCon, UInt32 messageType,
+                                   IOService *battery, void *messageArgument, vm_size_t argSize);
+    void noteCharger(IOService *battery);
+    void limitTimerFired(IOTimerEventSource *sender);
+    void resendLimits();
+    IOTimerEventSource  *fLimitTimer = nullptr;
+    IONotifier          *fBatteryMatch = nullptr;
+    IONotifier          *fBatteryInterest = nullptr;
+    volatile UInt32      fCharger = kChargerUnknown;
+    volatile uint32_t    fChargerPass = 0;
+    uint32_t             fChargerResends = 0;
 
     // ---- AMD kext access (our workloop only) ----
     bool     openClient();
